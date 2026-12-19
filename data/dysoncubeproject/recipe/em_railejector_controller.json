@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "B": "dysoncubeproject:beam",
+    "C": "#c:storage_blocks/copper",
+    "D": "#c:gems/diamond",
+    "R": "#c:dusts/redstone",
+    "S": "minecraft:smooth_stone_slab"
+  },
+  "pattern": [
+    "DRB",
+    "RCB",
+    "SSS"
+  ],
+  "result": {
+    "count": 1,
+    "id": "dysoncubeproject:em_railejector_controller"
+  }
+}

@@ -18,15 +18,18 @@
 //! game.
 use mod_api::{
     self, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent, BlockEntityTicksEvent,
-    BlockPart, BlockState, Command, Compound, Flow, Hooks, Host, HostSide, ItemPart, LevelHost,
-    LevelTickPreEvent, OnBlockPlacedByEvent, OnDestroyedByPlayerEvent, RegisterCommandsEvent,
-    Registrar, RegistrationContext, RunModCommandEvent, ServerHost, StateForPlacementEvent,
+    BlockPart, BlockState, Command, Compound, Flow, Hooks, Host, HostSide, InteractionResult,
+    ItemPart, LevelHost, LevelTickPreEvent, MenuContainer, MenuPart, MenuSlotRulesEvent,
+    OnBlockPlacedByEvent, OnDestroyedByPlayerEvent, RegisterCommandsEvent, Registrar,
+    RegistrationContext, RunModCommandEvent, Screen, ScreenEvent, ServerHost,
+    StateForPlacementEvent, UseItemOnEvent, UseWithoutItemEvent,
 };
 
 pub mod runtime;
 pub mod support;
 
-use support::{CONTROLLER, STRUCTURE};
+use runtime::{INPUT_SLOT_LIMIT, Machine};
+use support::{CONTROLLER, EJECTOR, STRUCTURE};
 
 #[derive(Default)]
 struct Mod;
@@ -37,6 +40,7 @@ impl Hooks for Mod {
     /// and the controller item's placement notice.
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         let controller = r.block_key(CONTROLLER);
+        let ejector = r.block_key(EJECTOR);
         let structure = r.block_key(STRUCTURE);
 
         // The same ids 0.1.0's `block_entity` hook gave each block, so a world keeps its
@@ -55,23 +59,55 @@ impl Hooks for Mod {
             .blocks(&[STRUCTURE])
             .build();
 
+        // The ejector: its 400,000 FE fill-only buffer, its one input slot and its tick.
+        let ejector_type = r
+            .block_entity_type("em_railejector_controller")
+            .blocks(&[EJECTOR])
+            .build();
+        r.block_entity_part(&ejector_type, EjectorEntity)
+            .expect("the ejector's block entity type is declared just above");
+        r.block_energy(&ejector, support::ejector_energy_buffer());
+        // The one slot and its menu: the game's ITEMS capability and the menu
+        // both read this container, so a hopper and a player click share it.
+        r.block_container(&ejector, support::ejector_container());
+        r.menu_part(support::EJECTOR_MENU, EjectorMenu);
+
         r.block_energy(&controller, support::energy_buffer());
-        r.block_part(controller, ReceiverBlock);
+        r.block_part(
+            controller,
+            ControllerBlock {
+                machine: Machine::Receiver,
+            },
+        );
+        r.block_part(
+            ejector,
+            ControllerBlock {
+                machine: Machine::Ejector,
+            },
+        );
         r.block_part(structure, ShellBlock);
 
-        let item = r.item_key(CONTROLLER);
-        r.item_part(item, ControllerItem);
+        let controller_item = r.item_key(CONTROLLER);
+        r.item_part(controller_item, ControllerItem);
+        let ejector_item = r.item_key(EJECTOR);
+        r.item_part(ejector_item, ControllerItem);
     }
 
-    /// `/dysoncubeproject status|set|add`, upstream's five usages at permission level 4.
+    /// `/dysoncubeproject status|set|add|energy`, upstream's five usages plus the
+    /// operator energy form at level 4, and the two GUI messages at level 0.
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
-        for usage in support::USAGES {
-            event.commands.push(Command::op(usage, 4));
+        for &(usage, level) in &support::USAGES {
+            event.commands.push(if level == 0 {
+                Command::new(usage)
+            } else {
+                Command::op(usage, level)
+            });
         }
     }
 
-    /// `DysonCubeProject`'s `LevelTickEvent.Pre`: every sphere of the Overworld refills
-    /// its reservoir once, before any receiver pulls from it.
+    /// `DysonCubeProject`'s `LevelTickEvent.Pre` on the Overworld: every sphere refills
+    /// its reservoir once, before any receiver pulls from it, and every 200 ticks the
+    /// spheres' percentage milestones are published.
     fn level_tick_pre(&self, host: HostSide<'_>, event: &mut LevelTickPreEvent) {
         let HostSide::Server(host) = host else {
             return;
@@ -79,6 +115,7 @@ impl Hooks for Mod {
         if event.level.dimension() != mod_api::DimensionKey::OVERWORLD {
             return;
         }
+        support::publish_advancements(host, event.level);
         support::generate_spheres(host);
     }
 
@@ -100,6 +137,7 @@ impl Hooks for Mod {
         let handled = support::run_command(
             host,
             level,
+            event.source,
             &event.command.literals,
             &event.command.arguments,
         );
@@ -111,13 +149,16 @@ impl Hooks for Mod {
     }
 }
 
-/// The controller's block: its placement refusal and its teardown.
-struct ReceiverBlock;
+/// A controller block: its placement refusal and its teardown. One Part serves
+/// both machines; `machine` says which multiblock it reserves.
+struct ControllerBlock {
+    machine: Machine,
+}
 
 #[mod_api::horizon_part]
-impl BlockPart for ReceiverBlock {
+impl BlockPart for ControllerBlock {
     /// `DefaultMultiblockControllerBlock.getStateForPlacement`: the controller may only
-    /// be placed where its 3×6×3 box is empty. `Some(None)` refuses the placement and
+    /// be placed where its box is empty. `Some(None)` refuses the placement and
     /// keeps the stack, as vanilla's `null` does.
     fn state_for_placement(
         &self,
@@ -129,17 +170,17 @@ impl BlockPart for ReceiverBlock {
             event.context.pos.y,
             event.context.pos.z,
         ];
-        (!support::placement_allowed(level, anchor)).then_some(None)
+        (!support::placement_allowed(level, self.machine, anchor)).then_some(None)
     }
 
-    /// `RayReceiverControllerBlock.onRemove`: a broken controller clears its placeholders.
+    /// `onRemove`: a broken controller clears its placeholders.
     fn on_destroyed_by_player(
         &self,
         host: &mut dyn ServerHost,
         event: &mut OnDestroyedByPlayerEvent<'_>,
     ) -> Option<bool> {
         let level = support::level_in_place(host)?;
-        support::break_controller(host, level, event.pos);
+        support::break_controller(host, level, self.machine, event.pos);
         // The break itself is unchanged.
         None
     }
@@ -162,6 +203,25 @@ impl BlockPart for ShellBlock {
         let level = support::level_in_place(host)?;
         support::break_placeholder(host, level, event.pos);
         None
+    }
+
+    /// A click on the shell opens its controller's menu (recorded deviation: the
+    /// port's placeholders are full cubes, upstream's split shape leaves the
+    /// controller reachable through most side cells).
+    fn use_without_item(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseWithoutItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        support::open_shell_menu(host, event.click.pos, event.click.player)
+    }
+
+    fn use_item_on(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseItemOnEvent<'_>,
+    ) -> Option<InteractionResult> {
+        support::open_shell_menu(host, event.click.pos, event.click.player)
     }
 }
 
@@ -199,7 +259,7 @@ impl BlockEntityPart for ReceiverEntity {
 }
 
 /// The controller item: placing it subscribes its placer's sphere and forms the
-/// multiblock (`setPlacedBy`).
+/// multiblock (`setPlacedBy`), for either machine.
 struct ControllerItem;
 
 #[mod_api::horizon_part]
@@ -208,11 +268,74 @@ impl ItemPart for ControllerItem {
         let Some(level) = support::level_in_place(host) else {
             return;
         };
+        let Some(machine) = support::machine_placed(host, level, event.pos) else {
+            return;
+        };
         // `setPlacedBy` subscribes the placer before it writes the shell.
         if let Some(placer) = event.placer {
             let _ = support::subscribe_receiver(host, level, event.pos, placer.uuid());
         }
-        support::form_shell(host, level, event.pos);
+        support::form_shell(host, level, machine, event.pos);
+    }
+}
+
+/// The ejector's block entity: its saved data and its one server tick.
+struct EjectorEntity;
+
+// A block entity Part must also be a block Part; it answers no block moment of its own.
+#[mod_api::horizon_part]
+impl BlockPart for EjectorEntity {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for EjectorEntity {
+    /// `EntityBlock.newBlockEntity`: the buffer, the slot and the bar start empty.
+    fn block_entity(
+        &self,
+        _level: mod_api::LevelSide,
+        _event: &mut BlockEntityEvent<'_>,
+    ) -> Option<Compound> {
+        Some(Compound::new())
+    }
+
+    /// `EntityBlock.getTicker`: the ejector ticks (`EMRailEjectorBlockEntity` is an
+    /// `ITickableBlockEntity`; the placeholders are not).
+    fn block_entity_ticks(&self, _host: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    /// One server tick of the ejector: the bar, the buffer's cost and the shot.
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        let Some(level) = support::level_in_place(host) else {
+            return;
+        };
+        support::ejector_tick(host, level, event.pos, &mut event.entity);
+    }
+
+    /// The ejector's screen: the machine's one slot, then the player's inventory.
+    /// Upstream's own background, its readout widgets and its two buttons stay
+    /// the recorded client gap; the slot is what makes the menu usable.
+    fn screen(&self, _host: &dyn Host, _event: &mut ScreenEvent<'_>) -> Option<Screen> {
+        Some(support::ejector_screen())
+    }
+}
+
+/// The ejector's menu: its slot takes the four sphere components only, one stack.
+struct EjectorMenu;
+
+#[mod_api::horizon_part]
+impl MenuPart for EjectorMenu {
+    fn menu_slot_rules(&self, host: &dyn Host, event: &mut MenuSlotRulesEvent<'_>) {
+        if event.container != MenuContainer::Main || event.slot != 0 {
+            return;
+        }
+        if support::component_of(host, event.stack.item()).is_none() {
+            event.may_place = false;
+            event.max_stack = 0;
+        } else {
+            event.max_stack = event
+                .max_stack
+                .min(u32::try_from(INPUT_SLOT_LIMIT).unwrap_or(64));
+        }
     }
 }
 
@@ -228,9 +351,10 @@ mod tests {
             super::CONTROLLER,
             "dysoncubeproject:ray_receiver_controller"
         );
+        assert_eq!(super::EJECTOR, "dysoncubeproject:em_railejector_controller");
         assert_eq!(super::STRUCTURE, "dysoncubeproject:multiblock_structure");
         // The sphere store's attachment key is the mod's own namespace, and the id it
         // writes is the one `status` prints, so a rename would orphan a saved world.
-        assert!(manifest.contains("version = \"0.2.1\""));
+        assert!(manifest.contains("version = \"0.2.7\""));
     }
 }

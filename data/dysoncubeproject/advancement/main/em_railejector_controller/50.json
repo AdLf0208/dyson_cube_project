@@ -1,0 +1,27 @@
+{
+  "parent": "dysoncubeproject:main/em_railejector_controller/25",
+  "criteria": {
+    "sphere_percentage": {
+      "trigger": "dysoncubeproject:sphere_percentage_50"
+    }
+  },
+  "display": {
+    "description": {
+      "translate": "advancement.dysoncubeproject.em_railejector_controller/sphere_percentage_50.description"
+    },
+    "frame": "challenge",
+    "icon": {
+      "count": 1,
+      "id": "dysoncubeproject:solar_sail_package"
+    },
+    "title": {
+      "translate": "advancement.dysoncubeproject.em_railejector_controller/sphere_percentage_50.title"
+    }
+  },
+  "requirements": [
+    [
+      "sphere_percentage"
+    ]
+  ],
+  "sends_telemetry_event": true
+}

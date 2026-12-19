@@ -253,7 +253,19 @@ impl Spheres {
     /// `setPlacedBy` creates the sphere it will feed and remembers the player is on it.
     pub fn subscribe(&mut self, player: &str, sphere: &str) {
         self.spheres.entry(sphere.to_owned()).or_default();
+        self.set_subscribed(player, sphere);
+    }
+
+    /// `subscribedPlayers.put(player, sphere)`: the GUI's subscribe message. It maps
+    /// the player only — the sphere appears when a controller is placed by them.
+    pub fn set_subscribed(&mut self, player: &str, sphere: &str) {
         self.subscribed.insert(player.to_owned(), sphere.to_owned());
+    }
+
+    /// `subscribedPlayers.remove(player)`: the GUI's unsubscribe message (`"-"`),
+    /// which returns the player to their own UUID.
+    pub fn unsubscribe(&mut self, player: &str) {
+        self.subscribed.remove(player);
     }
 
     /// The sphere with this id, when one exists.
@@ -355,16 +367,40 @@ impl Sky {
     pub fn harvests(&self) -> bool {
         self.overworld && self.is_day() && !self.is_raining() && self.sees_sky()
     }
+
+    /// `EMRailEjectorBlockEntity.canIncrease`'s world gates: day, no rain, the sky
+    /// above it, and the sun away from the horizon (`time > 10 && time < 350`).
+    #[must_use]
+    pub fn ejects(&self) -> bool {
+        let angle = sun_angle(self.day_time);
+        self.overworld
+            && self.is_day()
+            && !self.is_raining()
+            && self.sees_sky()
+            && angle > 10.0
+            && angle < 350.0
+    }
 }
 
 /// Whether the machine sees the sky: the column above it, from `anchor[1] + 1`
 /// up to `top`, is clear — with the machine's own shell skipped. `blocks_motion`
 /// is vanilla's `MOTION_BLOCKING` for a cell (a collision box, or a fluid).
 pub fn open_to_sky(blocks_motion: impl Fn([i32; 3]) -> bool, anchor: [i32; 3], top: i32) -> bool {
-    let shell = structure_positions(anchor);
+    open_to_sky_of(Machine::Receiver, blocks_motion, anchor, top)
+}
+
+/// [`open_to_sky`] for either machine: its own shell is transparent to it, and
+/// anything else that blocks motion (or holds a fluid) shadows it.
+pub fn open_to_sky_of(
+    machine: Machine,
+    blocks_motion: impl Fn([i32; 3]) -> bool,
+    anchor: [i32; 3],
+    top: i32,
+) -> bool {
+    let shell = machine.shell(anchor);
     (anchor[1] + 1..top).all(|y| {
         let pos = [anchor[0], y, anchor[2]];
-        // The machine's own shell is transparent to its own receiver; anything
+        // The machine's own shell is transparent to its own controller; anything
         // else that blocks movement (or holds a fluid) shadows it.
         shell.contains(&pos) || !blocks_motion(pos)
     })
@@ -453,6 +489,16 @@ pub enum SphereOp {
         sphere: String,
         value: i32,
     },
+    /// Our operator form: fill a controller's FE buffer at `pos` with `value`,
+    /// clamped to that machine's capacity. Upstream has no command for this; it is
+    /// the in-game source the pin's content does not provide.
+    Energy { pos: [i32; 3], value: i32 },
+    /// `subscribe <sphere>`: the GUI subscribe button's message, which reads that
+    /// sphere from now on.
+    Subscribe { sphere: String },
+    /// `unsubscribe`: the GUI unsubscribe button's message (`"-"`), which returns
+    /// the player to their own sphere.
+    Unsubscribe,
 }
 
 /// Why a line is not a command of this mod's.
@@ -465,8 +511,7 @@ pub enum LineError {
 }
 
 /// What a refused command answers with (upstream has no usage line).
-pub const USAGE: &str =
-    "Usage: /dysoncubeproject status <x> <y> <z>, set|add beams|panels <sphere> <value>";
+pub const USAGE: &str = "Usage: /dysoncubeproject status <x> <y> <z>, set|add beams|panels <sphere> <value>, energy <x> <y> <z> <value>, subscribe <sphere> | unsubscribe";
 
 pub fn parse_command(words: &[&str]) -> Result<SphereOp, LineError> {
     let Some((head, rest)) = words.split_first() else {
@@ -481,6 +526,19 @@ pub fn parse_command(words: &[&str]) -> Result<SphereOp, LineError> {
         }),
         ["set", stat, sphere, value] => change(Change::Set, stat, sphere, value),
         ["add", stat, sphere, value] => change(Change::Add, stat, sphere, value),
+        ["energy", x, y, z, value] => Ok(SphereOp::Energy {
+            pos: parse_pos([*x, *y, *z])?,
+            value: value.parse().map_err(|_| LineError::BadUsage)?,
+        }),
+        ["subscribe", sphere] => {
+            if sphere.is_empty() {
+                return Err(LineError::BadUsage);
+            }
+            Ok(SphereOp::Subscribe {
+                sphere: (*sphere).to_owned(),
+            })
+        }
+        ["unsubscribe"] => Ok(SphereOp::Unsubscribe),
         _ => Err(LineError::BadUsage),
     }
 }
@@ -522,6 +580,439 @@ fn change(change: Change, stat: &str, sphere: &str, value: &str) -> Result<Spher
             value,
         },
     })
+}
+
+// --- the EM Rail Ejector (slice 3) -------------------------------------------------------
+
+/// The ejector's multiblock footprint, from `EMRailEjectorControllerBlock.MULTIBLOCK_STRUCTURE`
+/// (`new MultiblockStructure(3, 3, 3, SHAPE)`).
+pub const EJECTOR_SIZE: i32 = 3;
+/// `Config.RAIL_EJECTOR_POWER_BUFFER`: the ejector's own FE buffer.
+pub const RAIL_EJECTOR_POWER_BUFFER: i32 = 400_000;
+/// `Config.RAIL_EJECTOR_CONSUME`: FE one ramp-up step costs a tick, before squaring.
+pub const RAIL_EJECTOR_CONSUME: i32 = 40;
+/// The progress bar's length (`new ProgressBarComponent(45, 21, 120)`).
+pub const EJECTOR_PROGRESS_TICKS: i32 = 120;
+/// Ticks a shot costs afterwards (`this.cooldown = 30`).
+pub const EJECTOR_COOLDOWN_TICKS: i32 = 30;
+/// The ramp-up cap (`Math.min(this.rampupAmount + 1, 64)`).
+pub const EJECTOR_MAX_RAMPUP: i32 = 64;
+/// The input slot's limit, one stack.
+pub const INPUT_SLOT_LIMIT: i32 = 64;
+/// How many FE one menu data unit is worth. Data slots are 16-bit on the wire
+/// as vanilla's are, so the 400,000 FE buffer is published in kFE (400 at
+/// most) instead of wrapping past 32,767.
+pub const MENU_POWER_SCALE: i32 = 1_000;
+
+/// The two multiblock controllers this package declares. `MultiblockStructure`
+/// is the same class for both; only the size and the written shell differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Machine {
+    /// `RayReceiverControllerBlock`: a 3×6×3 box.
+    Receiver,
+    /// `EMRailEjectorControllerBlock`: a 3×3×3 box.
+    Ejector,
+}
+
+impl Machine {
+    /// The structure's size, `new MultiblockStructure(sizeX, sizeY, sizeZ, …)`.
+    #[must_use]
+    pub fn size(self) -> [i32; 3] {
+        match self {
+            Self::Receiver => [SIZE_X, SIZE_Y, SIZE_Z],
+            Self::Ejector => [EJECTOR_SIZE; 3],
+        }
+    }
+
+    /// The box the controller at `anchor` reserves (`MultiblockStructure.validateSpace`).
+    #[must_use]
+    pub fn volume(self, anchor: [i32; 3]) -> Volume {
+        let [size_x, size_y, size_z] = self.size();
+        let half_x = size_x / 2;
+        let half_z = size_z / 2;
+        Volume {
+            min: [anchor[0] - half_x, anchor[1], anchor[2] - half_z],
+            max: [
+                anchor[0] - half_x + size_x - 1,
+                anchor[1] + size_y - 1,
+                anchor[2] - half_z + size_z - 1,
+            ],
+        }
+    }
+
+    /// The placeholder cells the controller writes around itself, in its
+    /// `setPlacedBy` order.
+    #[must_use]
+    pub fn shell(self, anchor: [i32; 3]) -> Vec<[i32; 3]> {
+        match self {
+            Self::Receiver => structure_positions(anchor).to_vec(),
+            Self::Ejector => ejector_structure_positions(anchor).to_vec(),
+        }
+    }
+
+    /// The FE buffer the machine's controller declares (`Config.RAY_RECEIVER_POWER_BUFFER`
+    /// / `Config.RAIL_EJECTOR_POWER_BUFFER`).
+    #[must_use]
+    pub fn energy_capacity(self) -> i32 {
+        match self {
+            Self::Receiver => RAY_RECEIVER_POWER_BUFFER,
+            Self::Ejector => RAIL_EJECTOR_POWER_BUFFER,
+        }
+    }
+
+    /// What an operator's `energy <pos> <value>` leaves in the buffer: the value
+    /// clamped to `0..=capacity`, as the block entity's own reads clamp it.
+    #[must_use]
+    pub fn clamp_energy(self, value: i32) -> i32 {
+        value.clamp(0, self.energy_capacity())
+    }
+}
+
+/// `MultiblockStructure.validateSpace` for either machine: every cell of the box
+/// must be air, the controller's own cell included.
+///
+/// # Errors
+/// The first cell that is not air, bottom layer first.
+pub fn validate_space_of(
+    machine: Machine,
+    is_air: impl Fn([i32; 3]) -> bool,
+    anchor: [i32; 3],
+) -> Result<Volume, Blocked> {
+    let volume = machine.volume(anchor);
+    for y in volume.min[1]..=volume.max[1] {
+        for x in volume.min[0]..=volume.max[0] {
+            for z in volume.min[2]..=volume.max[2] {
+                let pos = [x, y, z];
+                if !is_air(pos) {
+                    return Err(Blocked { pos });
+                }
+            }
+        }
+    }
+    Ok(volume)
+}
+
+/// The placeholder blocks `EMRailEjectorControllerBlock.setPlacedBy` writes: the
+/// 3×3 ring of its base layer without the controller, then the two cells above it.
+#[must_use]
+pub fn ejector_structure_positions(anchor: [i32; 3]) -> [[i32; 3]; 10] {
+    let at = |dx: i32, dy: i32, dz: i32| [anchor[0] + dx, anchor[1] + dy, anchor[2] + dz];
+    [
+        at(-1, 0, -1),
+        at(-1, 0, 0),
+        at(-1, 0, 1),
+        at(0, 0, -1),
+        at(0, 0, 1),
+        at(1, 0, -1),
+        at(1, 0, 0),
+        at(1, 0, 1),
+        at(0, 1, 0),
+        at(0, 2, 0),
+    ]
+}
+
+/// One of the four sphere component items, `DysonComponentItem(solarSail, beam)`
+/// as `DCPContent` builds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Component {
+    SolarSail,
+    SolarSailPackage,
+    Beam,
+    BeamPackage,
+}
+
+impl Component {
+    /// The four, in the jar's registration order.
+    pub const ALL: [Self; 4] = [
+        Self::SolarSail,
+        Self::SolarSailPackage,
+        Self::Beam,
+        Self::BeamPackage,
+    ];
+
+    /// The registry id the jar gives it.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::SolarSail => "dysoncubeproject:solar_sail",
+            Self::SolarSailPackage => "dysoncubeproject:solar_sail_package",
+            Self::Beam => "dysoncubeproject:beam",
+            Self::BeamPackage => "dysoncubeproject:beam_package",
+        }
+    }
+
+    /// What one adds to its sphere, as (sails, beams).
+    #[must_use]
+    pub fn gain(self) -> (i32, i32) {
+        match self {
+            Self::SolarSail => (1, 0),
+            Self::SolarSailPackage => (8, 0),
+            Self::Beam => (0, 1),
+            Self::BeamPackage => (0, 4),
+        }
+    }
+
+    /// The index the ejector's saved slot stores it as.
+    #[must_use]
+    pub fn index(self) -> i32 {
+        match self {
+            Self::SolarSail => 0,
+            Self::SolarSailPackage => 1,
+            Self::Beam => 2,
+            Self::BeamPackage => 3,
+        }
+    }
+
+    /// From its saved index, when it is one of the four.
+    #[must_use]
+    pub fn from_index(index: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|one| one.index() == index)
+    }
+}
+
+/// The input slot's stack: which component, and how many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Input {
+    pub component: Component,
+    pub count: i32,
+}
+
+/// One tick's outcome of the ejector's bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shot {
+    /// Nothing progressed (no input, no sky, a cooldown, a cap).
+    Idle,
+    /// The bar moved and is not full yet.
+    Progressing,
+    /// The bar finished: what one shot added to the sphere.
+    Fired { beams: i32, sails: i32 },
+}
+
+/// `EMRailEjectorBlockEntity` without the world: its buffer, its one input slot,
+/// the progress bar, the ramp-up and the cooldown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ejector {
+    /// The int `energy` in its saved compound (API 142).
+    pub energy: i32,
+    /// The input slot (`InventoryComponent("input", …, 1)`).
+    pub input: Option<Input>,
+    /// The bar, `0..=120`.
+    pub progress: i32,
+    /// What the next shot uses (`rampupAmount`, `0..=64`; upstream starts at 0).
+    pub rampup: i32,
+    /// Ticks before the next shot may start.
+    pub cooldown: i32,
+}
+
+impl Ejector {
+    /// A fresh ejector: no power, no input, upstream's zeroed counters.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The buffer, clamped to `RAIL_EJECTOR_POWER_BUFFER`.
+    #[must_use]
+    pub fn energy(&self) -> i32 {
+        self.energy.clamp(0, RAIL_EJECTOR_POWER_BUFFER)
+    }
+
+    /// The ejector menu's data slots (`ContainerData`): the bar's progress and
+    /// the buffer in kFE ([`MENU_POWER_SCALE`]), the two values
+    /// `data/dysoncubeproject/horizon/menu/em_railejector_controller.json`
+    /// declares.
+    #[must_use]
+    pub fn menu_data(&self) -> [i32; 2] {
+        [self.progress, self.energy() / MENU_POWER_SCALE]
+    }
+
+    /// Puts up to `amount` into the buffer, answering what went in.
+    pub fn insert_energy(&mut self, amount: i32) -> i32 {
+        let room = RAIL_EJECTOR_POWER_BUFFER.saturating_sub(self.energy());
+        let went = amount.max(0).min(room);
+        self.energy = self.energy().saturating_add(went);
+        went
+    }
+
+    /// The menu slot's stack: the input as one component and its count.
+    #[must_use]
+    pub fn stack(&self) -> Option<(Component, i32)> {
+        self.input
+            .map(|input| (input.component, input.count.clamp(0, INPUT_SLOT_LIMIT)))
+    }
+
+    /// Loads the menu slot from the container's stack: one component kind, at
+    /// most one stack; none or an empty count is an empty slot.
+    pub fn load_stack(&mut self, stack: Option<(Component, i32)>) {
+        self.input = stack.and_then(|(component, count)| {
+            let count = count.clamp(0, INPUT_SLOT_LIMIT);
+            (count > 0).then_some(Input { component, count })
+        });
+    }
+
+    /// Puts up to `count` of `component` into the input slot: one kind per slot,
+    /// up to a stack. Answers what went in.
+    pub fn insert_item(&mut self, component: Component, count: i32) -> i32 {
+        if count <= 0 {
+            return 0;
+        }
+        match &mut self.input {
+            Some(input) if input.component == component => {
+                let went = count
+                    .min(INPUT_SLOT_LIMIT.saturating_sub(input.count))
+                    .max(0);
+                input.count += went;
+                went
+            }
+            Some(_) => 0,
+            None => {
+                let went = count.min(INPUT_SLOT_LIMIT);
+                self.input = Some(Input {
+                    component,
+                    count: went,
+                });
+                went
+            }
+        }
+    }
+
+    /// What one tick costs the buffer at this ramp-up: `rampup² × 40`.
+    #[must_use]
+    pub fn energy_per_tick(&self) -> i32 {
+        self.rampup
+            .saturating_mul(self.rampup)
+            .saturating_mul(RAIL_EJECTOR_CONSUME)
+    }
+
+    /// `canIncrease`, without its ramp-up side effect: the slot has a component,
+    /// the sky allows a shot, the sphere has room, and the buffer can pay.
+    #[must_use]
+    pub fn can_progress(&self, sky: Sky, sphere: &Sphere) -> bool {
+        if self.cooldown > 0 {
+            return false;
+        }
+        let Some(input) = &self.input else {
+            return false;
+        };
+        if !sky.ejects() || sphere.progress() >= 1.0 {
+            return false;
+        }
+        let (sails, beams) = input.component.gain();
+        if sails > 0 && sphere.solar_panels.saturating_add(sails) > sphere.max_solar_panels() {
+            return false;
+        }
+        if beams > 0 && sphere.beams >= sphere.max_beams() {
+            return false;
+        }
+        if self.rampup > 1 && self.energy() < self.energy_per_tick() {
+            return false;
+        }
+        true
+    }
+
+    /// One server tick of the bar: `serverTick`'s progress branch, `onTickWork`
+    /// (the buffer's cost) and `onFinishWork` (the shot and the ramp-up).
+    pub fn tick(&mut self, sky: Sky, sphere: &mut Sphere) -> Shot {
+        let shot = if self.can_progress(sky, sphere) {
+            let cost = self.energy_per_tick();
+            self.energy = self.energy().saturating_sub(cost);
+            self.progress += 1;
+            if self.progress >= EJECTOR_PROGRESS_TICKS {
+                self.progress = 0;
+                self.finish(sphere)
+            } else {
+                Shot::Progressing
+            }
+        } else {
+            // `canIncrease` false and `canReset` true: the bar starts over; a ramp-up
+            // step that could not afford its shot falls back to one item.
+            if self.cooldown == 0 && self.rampup > 1 && self.energy() < self.energy_per_tick() {
+                self.rampup = 1;
+            }
+            self.progress = 0;
+            Shot::Idle
+        };
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+        }
+        shot
+    }
+
+    /// `onFinishWork`: up to `rampup` input items are consumed, each adding its
+    /// component's sails and beams to the sphere; the cooldown and the next
+    /// ramp-up follow.
+    fn finish(&mut self, sphere: &mut Sphere) -> Shot {
+        let mut reset = false;
+        let mut added_beams = 0;
+        let mut added_sails = 0;
+        for _ in 0..self.rampup {
+            match self.input.as_mut() {
+                Some(input) if input.count > 0 => {
+                    input.count -= 1;
+                    let (sails, beams) = input.component.gain();
+                    let before_beams = sphere.beams;
+                    sphere.add_beams(beams);
+                    added_beams += sphere.beams - before_beams;
+                    let before_sails = sphere.solar_panels;
+                    sphere.add_solar_panels(sails);
+                    added_sails += sphere.solar_panels - before_sails;
+                }
+                _ => reset = true,
+            }
+        }
+        if self.input.as_ref().is_some_and(|input| input.count <= 0) {
+            self.input = None;
+        }
+        self.cooldown = EJECTOR_COOLDOWN_TICKS;
+        self.rampup = if reset {
+            1
+        } else {
+            (self.rampup + 1).min(EJECTOR_MAX_RAMPUP)
+        };
+        Shot::Fired {
+            beams: added_beams,
+            sails: added_sails,
+        }
+    }
+}
+
+/// `getTimeOfDay(1f) * 360f`: the sun's angle in degrees over the day.
+#[must_use]
+pub fn sun_angle(day_time: i64) -> f64 {
+    (day_time.rem_euclid(TICKS_PER_DAY) as f64) * 360.0 / (TICKS_PER_DAY as f64)
+}
+
+// --- the sphere-percentage advancements (slice 6) ---------------------------------------
+
+/// The six milestones of the jar's advancement tree, the numbers its files are
+/// named by (`data/dysoncubeproject/advancement/main/em_railejector_controller/<n>.json`).
+pub const MILESTONES: [i32; 6] = [5, 15, 25, 50, 75, 100];
+
+/// How often the milestones are published: `DysonCubeProject`'s `gameTime % 200`.
+pub const PUBLISH_PERIOD: i64 = 200;
+
+/// The mod's trigger for one milestone. Upstream's criterion is
+/// `minecraft:impossible`, awarded from code; a mod may not fire a `minecraft:`
+/// trigger at the pin, so each milestone names a trigger of this mod's own.
+#[must_use]
+pub fn milestone_trigger(threshold: i32) -> String {
+    format!("dysoncubeproject:sphere_percentage_{threshold}")
+}
+
+/// The milestones a sphere at `progress_percent` has reached, in order:
+/// upstream's `progress >= amount` for each amount.
+#[must_use]
+pub fn milestones_reached(progress_percent: f64) -> Vec<i32> {
+    MILESTONES
+        .into_iter()
+        .filter(|threshold| progress_percent >= f64::from(*threshold))
+        .collect()
+}
+
+/// Whether this level tick publishes: upstream's `getGameTime() % 200 == 0`.
+#[must_use]
+pub fn publishes_at(game_time: i64) -> bool {
+    game_time.rem_euclid(PUBLISH_PERIOD) == 0
 }
 
 #[cfg(test)]
@@ -968,6 +1459,32 @@ mod tests {
     }
 
     #[test]
+    fn a_subscription_message_maps_a_player_without_creating_a_sphere() {
+        let mut spheres = Spheres::new();
+        let player = "10000000-0000-0000-0000-0000000000aa";
+        spheres.set_subscribed(player, "shared-sphere");
+        assert_eq!(spheres.sphere_for(player), "shared-sphere");
+        assert_eq!(
+            spheres.sphere("shared-sphere"),
+            None,
+            "the GUI message only maps a player; the sphere appears when a controller is placed"
+        );
+    }
+
+    #[test]
+    fn unsubscribing_returns_a_player_to_their_own_uuid() {
+        let mut spheres = Spheres::new();
+        let player = "10000000-0000-0000-0000-0000000000aa";
+        spheres.set_subscribed(player, "shared-sphere");
+        spheres.unsubscribe(player);
+        assert_eq!(spheres.sphere_for(player), player);
+        assert!(spheres.subscribed.is_empty());
+        // Removing a subscription that is not there changes nothing.
+        spheres.unsubscribe(player);
+        assert_eq!(spheres.sphere_for(player), player);
+    }
+
+    #[test]
     fn two_receivers_draw_from_one_reservoir() {
         let mut spheres = Spheres::new();
         let id = "shared-sphere";
@@ -1112,6 +1629,62 @@ mod tests {
     }
 
     #[test]
+    fn the_energy_form_parses_a_position_and_a_value() {
+        assert_eq!(
+            parse_command(&["dysoncubeproject", "energy", "-3", "140", "12", "5000"]),
+            Ok(SphereOp::Energy {
+                pos: [-3, 140, 12],
+                value: 5000
+            })
+        );
+    }
+
+    #[test]
+    fn the_subscription_forms_parse() {
+        assert_eq!(
+            parse_command(&["dysoncubeproject", "subscribe", "shared"]),
+            Ok(SphereOp::Subscribe {
+                sphere: "shared".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_command(&["dysoncubeproject", "unsubscribe"]),
+            Ok(SphereOp::Unsubscribe)
+        );
+        assert_eq!(
+            parse_command(&["dysoncubeproject", "subscribe", ""]),
+            Err(LineError::BadUsage)
+        );
+        assert_eq!(
+            parse_command(&["dysoncubeproject", "unsubscribe", "extra"]),
+            Err(LineError::BadUsage)
+        );
+    }
+
+    #[test]
+    fn each_machine_clamps_an_operators_energy_to_its_own_capacity() {
+        assert_eq!(
+            Machine::Receiver.energy_capacity(),
+            RAY_RECEIVER_POWER_BUFFER
+        );
+        assert_eq!(
+            Machine::Ejector.energy_capacity(),
+            RAIL_EJECTOR_POWER_BUFFER
+        );
+        assert_eq!(Machine::Ejector.clamp_energy(-7), 0);
+        assert_eq!(Machine::Ejector.clamp_energy(100_000), 100_000);
+        assert_eq!(
+            Machine::Ejector.clamp_energy(i32::MAX),
+            RAIL_EJECTOR_POWER_BUFFER
+        );
+        assert_eq!(
+            Machine::Receiver.clamp_energy(i32::MAX),
+            RAY_RECEIVER_POWER_BUFFER
+        );
+        assert_eq!(Machine::Receiver.clamp_energy(5_000), 5_000);
+    }
+
+    #[test]
     fn another_command_is_left_alone() {
         assert_eq!(
             parse_command(&["bigreactors", "status", "0", "0", "0"]),
@@ -1130,6 +1703,8 @@ mod tests {
             vec!["dysoncubeproject", "set", "sails", "sphere", "4"],
             vec!["dysoncubeproject", "add", "beams", "sphere", "many"],
             vec!["dysoncubeproject", "status", "1", "2", "x"],
+            vec!["dysoncubeproject", "energy", "1", "2", "3"],
+            vec!["dysoncubeproject", "energy", "1", "2", "3", "many"],
         ] {
             assert_eq!(parse_command(&words), Err(LineError::BadUsage), "{words:?}");
         }
@@ -1145,6 +1720,10 @@ mod tests {
             parse_command(&["dysoncubeproject", "set", "beams", "a", "1", "2"]),
             Err(LineError::BadUsage)
         );
+        assert_eq!(
+            parse_command(&["dysoncubeproject", "energy", "1", "2", "3", "4", "5"]),
+            Err(LineError::BadUsage)
+        );
     }
 
     #[test]
@@ -1154,5 +1733,370 @@ mod tests {
         let mut buffer = Buffer::new(RAY_RECEIVER_POWER_BUFFER - 10);
         assert_eq!(buffer.insert(1_000), 10);
         assert_eq!(buffer.insert(1_000), 0);
+    }
+
+    // --- the EM Rail Ejector -------------------------------------------------
+
+    fn daylight() -> Sky {
+        Sky {
+            overworld: true,
+            day_time: 6_000,
+            rain: 0.0,
+            open_to_sky: true,
+        }
+    }
+
+    /// Ticks until the bar fires once (a cooldown may still be running first).
+    fn fire_once(ejector: &mut Ejector, sphere: &mut Sphere) -> Shot {
+        for _ in 0..(EJECTOR_PROGRESS_TICKS + EJECTOR_COOLDOWN_TICKS + 2) {
+            let shot = ejector.tick(daylight(), sphere);
+            if matches!(shot, Shot::Fired { .. }) {
+                return shot;
+            }
+        }
+        panic!("no shot within one bar and one cooldown");
+    }
+
+    #[test]
+    fn the_ejector_box_is_three_cubed_around_its_base_centre() {
+        let volume = validate_space_of(Machine::Ejector, air_at, [100, 140, 0])
+            .expect("an empty 3x3x3 forms");
+        assert_eq!(volume.min, [99, 140, -1]);
+        assert_eq!(volume.max, [101, 142, 1]);
+        assert_eq!(volume.size(), [3, 3, 3]);
+        assert_eq!(Machine::Receiver.volume([100, 140, 0]).size(), [3, 6, 3]);
+        // The controller's own cell counts: a block there refuses.
+        let blocked = [100, 140, 0];
+        assert_eq!(
+            validate_space_of(Machine::Ejector, |pos| pos != blocked, [100, 140, 0]),
+            Err(Blocked { pos: blocked })
+        );
+    }
+
+    #[test]
+    fn the_ejector_writes_the_ten_placeholders_upstream_writes() {
+        let positions = ejector_structure_positions([10, 20, 30]);
+        assert_eq!(positions.len(), 10);
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let expected = [10 + dx, 20, 30 + dz];
+                if (dx, dz) == (0, 0) {
+                    assert!(!positions.contains(&expected), "the controller's own cell");
+                } else {
+                    assert!(
+                        positions.contains(&expected),
+                        "the base ring at {expected:?}"
+                    );
+                }
+            }
+        }
+        assert!(positions.contains(&[10, 21, 30]));
+        assert!(positions.contains(&[10, 22, 30]));
+        assert_eq!(Machine::Ejector.shell([10, 20, 30]).len(), 10);
+        assert_eq!(Machine::Receiver.shell([10, 20, 30]).len(), 16);
+    }
+
+    #[test]
+    fn the_ejectors_own_shell_does_not_shadow_it() {
+        let shell = ejector_structure_positions([0, 64, 0]);
+        // Every shell cell blocks motion, yet the machine still sees the sky.
+        assert!(open_to_sky_of(
+            Machine::Ejector,
+            |pos| shell.contains(&pos),
+            [0, 64, 0],
+            320
+        ));
+        // A block above the shell is not the shell, and shadows it.
+        assert!(!open_to_sky_of(
+            Machine::Ejector,
+            |pos| shell.contains(&pos) || pos == [0, 67, 0],
+            [0, 64, 0],
+            320
+        ));
+    }
+
+    #[test]
+    fn the_component_items_carry_upstreams_values() {
+        assert_eq!(Component::Beam.gain(), (0, 1));
+        assert_eq!(Component::BeamPackage.gain(), (0, 4));
+        assert_eq!(Component::SolarSail.gain(), (1, 0));
+        assert_eq!(Component::SolarSailPackage.gain(), (8, 0));
+        for one in Component::ALL {
+            assert_eq!(Component::from_index(one.index()), Some(one));
+            assert_eq!(
+                one.id(),
+                format!("dysoncubeproject:{}", one.id().split(':').nth(1).unwrap())
+            );
+        }
+        assert_eq!(Component::from_index(9), None);
+    }
+
+    #[test]
+    fn the_ejector_fires_only_by_day_with_sky_and_sun() {
+        let mut sky = daylight();
+        assert!(sky.ejects());
+        sky.rain = 1.0;
+        assert!(!sky.ejects(), "rain");
+        sky.rain = 0.0;
+        sky.day_time = 18_000;
+        assert!(!sky.ejects(), "night");
+        sky.day_time = 100;
+        assert!(!sky.ejects(), "the sun is at the horizon");
+        sky.day_time = 6_000;
+        sky.open_to_sky = false;
+        assert!(!sky.ejects(), "a roof");
+        assert_eq!(sun_angle(0), 0.0);
+        assert_eq!(sun_angle(12_000), 180.0);
+    }
+
+    #[test]
+    fn the_input_takes_only_component_items() {
+        let mut ejector = Ejector::new();
+        assert_eq!(ejector.insert_item(Component::Beam, 3), 3);
+        assert_eq!(ejector.insert_item(Component::Beam, 100), 61);
+        assert_eq!(
+            ejector.insert_item(Component::SolarSail, 1),
+            0,
+            "one item kind per slot"
+        );
+        assert_eq!(
+            ejector.input,
+            Some(Input {
+                component: Component::Beam,
+                count: 64
+            })
+        );
+    }
+
+    #[test]
+    fn a_menu_stack_loads_as_one_component_kind_capped() {
+        let mut ejector = Ejector::new();
+        assert_eq!(ejector.stack(), None);
+        ejector.load_stack(Some((Component::Beam, 100)));
+        assert_eq!(
+            ejector.stack(),
+            Some((Component::Beam, INPUT_SLOT_LIMIT)),
+            "the slot holds one stack at most"
+        );
+        ejector.load_stack(Some((Component::SolarSail, 3)));
+        assert_eq!(
+            ejector.stack(),
+            Some((Component::SolarSail, 3)),
+            "the menu may swap the kind"
+        );
+        ejector.load_stack(Some((Component::SolarSail, 0)));
+        assert_eq!(ejector.stack(), None, "an empty stack is an empty slot");
+        ejector.load_stack(None);
+        assert_eq!(ejector.stack(), None);
+    }
+
+    #[test]
+    fn the_menu_slot_is_the_input_a_shot_consumes() {
+        let mut ejector = Ejector::new();
+        ejector.load_stack(Some((Component::Beam, 5)));
+        ejector.rampup = 1;
+        let mut sphere = Sphere::new();
+        assert!(matches!(
+            fire_once(&mut ejector, &mut sphere),
+            Shot::Fired { .. }
+        ));
+        assert_eq!(
+            ejector.stack(),
+            Some((Component::Beam, 4)),
+            "the shot took one from the slot"
+        );
+    }
+
+    #[test]
+    fn the_menu_data_slots_are_the_bar_and_the_buffer() {
+        let mut ejector = Ejector::new();
+        ejector.insert_item(Component::Beam, 5);
+        ejector.rampup = 2;
+        ejector.energy = 10_000;
+        assert_eq!(
+            ejector.menu_data(),
+            [0, 10_000 / MENU_POWER_SCALE],
+            "an idle bar and 10,000 FE as kFE"
+        );
+        let mut sphere = Sphere::new();
+        assert_eq!(ejector.tick(daylight(), &mut sphere), Shot::Progressing);
+        assert_eq!(ejector.progress, 1);
+        assert_eq!(ejector.energy, 10_000 - 2 * 2 * RAIL_EJECTOR_CONSUME);
+        assert_eq!(
+            ejector.menu_data(),
+            [1, (10_000 - 160) / MENU_POWER_SCALE],
+            "the bar's progress and the buffer after the tick's cost"
+        );
+        ejector.energy = RAIL_EJECTOR_POWER_BUFFER;
+        assert_eq!(
+            ejector.menu_data()[1],
+            RAIL_EJECTOR_POWER_BUFFER / MENU_POWER_SCALE
+        );
+        assert!(
+            ejector.menu_data()[1] <= i32::from(i16::MAX),
+            "a data slot is 16-bit on the wire, so the buffer must not be sent raw"
+        );
+    }
+
+    #[test]
+    fn the_first_bar_cycle_fires_nothing_because_the_rampup_starts_at_zero() {
+        let mut ejector = Ejector::new();
+        ejector.insert_item(Component::Beam, 5);
+        let mut sphere = Sphere::new();
+        let mut last = Shot::Progressing;
+        for _ in 0..EJECTOR_PROGRESS_TICKS {
+            last = ejector.tick(daylight(), &mut sphere);
+        }
+        assert_eq!(last, Shot::Fired { beams: 0, sails: 0 });
+        assert_eq!(sphere.beams, 0);
+        assert_eq!(ejector.input.as_ref().map(|input| input.count), Some(5));
+        assert_eq!(ejector.rampup, 1);
+        // 30 is set on the firing tick and the same tick's tail takes one.
+        assert_eq!(ejector.cooldown, EJECTOR_COOLDOWN_TICKS - 1);
+    }
+
+    #[test]
+    fn the_next_cycles_fire_one_then_two_items() {
+        let mut ejector = Ejector::new();
+        ejector.insert_item(Component::Beam, 5);
+        ejector.rampup = 1; // as the first cycle leaves it
+        ejector.energy = RAIL_EJECTOR_POWER_BUFFER;
+        let mut sphere = Sphere::new();
+        assert_eq!(
+            fire_once(&mut ejector, &mut sphere),
+            Shot::Fired { beams: 1, sails: 0 }
+        );
+        assert_eq!(ejector.rampup, 2);
+        assert_eq!(
+            fire_once(&mut ejector, &mut sphere),
+            Shot::Fired { beams: 2, sails: 0 }
+        );
+        assert_eq!(ejector.rampup, 3);
+        // The third shot wants three but only two are left: it fires two and the
+        // ramp-up falls back to one.
+        assert_eq!(
+            fire_once(&mut ejector, &mut sphere),
+            Shot::Fired { beams: 2, sails: 0 }
+        );
+        assert_eq!(ejector.rampup, 1);
+        assert_eq!(ejector.input, None);
+        assert_eq!(sphere.beams, 5);
+        // 120 ticks each at ramp-up 1, 2 and 3, at 40 FE a step.
+        assert_eq!(
+            ejector.energy,
+            RAIL_EJECTOR_POWER_BUFFER
+                - 120 * RAIL_EJECTOR_CONSUME
+                - 120 * 4 * RAIL_EJECTOR_CONSUME
+                - 120 * 9 * RAIL_EJECTOR_CONSUME
+        );
+    }
+
+    #[test]
+    fn without_power_the_rampup_never_grows_past_one() {
+        let mut ejector = Ejector::new();
+        ejector.insert_item(Component::Beam, 5);
+        ejector.rampup = 1;
+        let mut sphere = Sphere::new();
+        assert_eq!(
+            fire_once(&mut ejector, &mut sphere),
+            Shot::Fired { beams: 1, sails: 0 }
+        );
+        // The next cycle cannot pay 2² × 40, so it fires one item again.
+        assert_eq!(
+            fire_once(&mut ejector, &mut sphere),
+            Shot::Fired { beams: 1, sails: 0 }
+        );
+        // Once the cooldown is over, the unpayable ramp-up falls back.
+        for _ in 0..(EJECTOR_COOLDOWN_TICKS + 2) {
+            ejector.tick(daylight(), &mut sphere);
+        }
+        assert_eq!(ejector.rampup, 1);
+    }
+
+    #[test]
+    fn a_sail_grows_the_sphere_only_when_a_beam_supports_it() {
+        let mut ejector = Ejector::new();
+        ejector.insert_item(Component::SolarSailPackage, 1);
+        ejector.rampup = 1;
+        let mut sphere = Sphere::new();
+        assert!(!ejector.can_progress(daylight(), &sphere));
+        sphere.beams = 2; // supports twelve sails
+        assert_eq!(
+            fire_once(&mut ejector, &mut sphere),
+            Shot::Fired { beams: 0, sails: 8 }
+        );
+        assert_eq!(sphere.solar_panels, 8);
+    }
+
+    #[test]
+    fn a_rampup_that_cannot_pay_falls_back_to_one_item() {
+        let mut ejector = Ejector::new();
+        ejector.insert_item(Component::Beam, 5);
+        ejector.rampup = 2;
+        ejector.energy = 100; // under 2² × 40
+        let mut sphere = Sphere::new();
+        assert_eq!(ejector.tick(daylight(), &mut sphere), Shot::Idle);
+        assert_eq!(ejector.rampup, 1);
+        assert_eq!(ejector.progress, 0);
+        ejector.energy = 160;
+        assert_eq!(ejector.tick(daylight(), &mut sphere), Shot::Progressing);
+        assert_eq!(ejector.energy, 120);
+    }
+
+    #[test]
+    fn the_ejector_buffer_clamps_to_four_hundred_thousand() {
+        let mut ejector = Ejector::new();
+        assert_eq!(ejector.insert_energy(500_000), RAIL_EJECTOR_POWER_BUFFER);
+        assert_eq!(ejector.energy(), RAIL_EJECTOR_POWER_BUFFER);
+        assert_eq!(ejector.insert_energy(10), 0);
+        ejector.energy = -50;
+        assert_eq!(ejector.energy(), 0);
+    }
+
+    // --- the sphere-percentage advancements ---------------------------------
+
+    #[test]
+    fn the_milestones_are_the_jars_six() {
+        assert_eq!(MILESTONES, [5, 15, 25, 50, 75, 100]);
+    }
+
+    #[test]
+    fn a_sphere_reaches_each_milestone_at_its_percentage() {
+        assert_eq!(milestones_reached(0.0), Vec::<i32>::new());
+        assert_eq!(milestones_reached(4.999), Vec::<i32>::new());
+        assert_eq!(milestones_reached(5.0), vec![5]);
+        assert_eq!(milestones_reached(14.999), vec![5]);
+        assert_eq!(milestones_reached(15.0), vec![5, 15]);
+        assert_eq!(milestones_reached(99.9), vec![5, 15, 25, 50, 75]);
+        assert_eq!(milestones_reached(100.0), MILESTONES.to_vec());
+        assert_eq!(
+            milestones_reached(250.0),
+            MILESTONES.to_vec(),
+            "a value past 100% still grants every milestone once"
+        );
+    }
+
+    #[test]
+    fn each_milestone_names_its_own_trigger() {
+        assert_eq!(milestone_trigger(5), "dysoncubeproject:sphere_percentage_5");
+        assert_eq!(
+            milestone_trigger(100),
+            "dysoncubeproject:sphere_percentage_100"
+        );
+        let unique: std::collections::BTreeSet<String> =
+            MILESTONES.into_iter().map(milestone_trigger).collect();
+        assert_eq!(unique.len(), MILESTONES.len(), "one trigger per milestone");
+    }
+
+    #[test]
+    fn publishing_happens_every_two_hundred_ticks() {
+        for time in [0, 200, 400, 1_000] {
+            assert!(publishes_at(time), "t={time} publishes");
+        }
+        for time in [1, 199, 201, 399, 1_001] {
+            assert!(!publishes_at(time), "t={time} does not publish");
+        }
+        assert!(publishes_at(-200), "a negative clock wraps");
+        assert!(!publishes_at(-199));
     }
 }

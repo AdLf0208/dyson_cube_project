@@ -26,6 +26,7 @@ ENTRIES=(
     "assets/$ID/textures/block/ray_receiver_base.png"
     "assets/$ID/textures/block/ray_receiver_plate.png"
     "assets/$ID/textures/block/particle.png"
+    "assets/$ID/textures/block/em_railejector_controller.png"
     "assets/$ID/textures/item/beam.png"
     "assets/$ID/textures/item/beam_package.png"
     "assets/$ID/textures/item/solar_sail.png"

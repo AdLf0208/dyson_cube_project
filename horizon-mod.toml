@@ -12,8 +12,8 @@ id = "dysoncubeproject"
 name = "Dyson Cube Project"
 # The port's own version, not the original mod's 1.0.5: a resubmission is always a new
 # version (the retired .hnmod bundle was 0.1.0, the flat package's first publication 0.2.0).
-version = "0.2.1"
-description = """A Dyson-sphere ray receiver: place the controller where its 3x6x3 shell fits and it writes the sixteen multiblock placeholders around itself, then pulls up to 50,000,000 FE a tick from the sphere of solar sails its owner subscribed to into a 100,000,000 FE buffer that only gives power through its bottom face. The sphere is the level's shared per-player sphere (one store, saved with the world, generated once per tick), so several receivers draw from it together: beams support six sails each and a sail makes 20 FE a tick. /dysoncubeproject status reads a controller and set|add beams|panels change a sphere by its id. This package has the receiver, its multiblock and the beam and solar-sail components; the EM Rail Ejector (the only way to grow a sphere in game), the client renderers and GUIs, and the advancements are not ported yet."""
+version = "0.2.7"
+description = """A Dyson-sphere ray receiver: place the controller where its 3x6x3 shell fits and it writes the sixteen multiblock placeholders around itself, then pulls up to 50,000,000 FE a tick from the sphere of solar sails its owner subscribed to into a 100,000,000 FE buffer that only gives power through its bottom face. The sphere is the level's shared per-player sphere (one store, saved with the world, generated once per tick), so several receivers draw from it together: beams support six sails each and a sail makes 20 FE a tick. /dysoncubeproject status reads a controller, set|add beams|panels change a sphere by its id, an operator energy form fills either controller's FE buffer in game, and the player forms subscribe <sphere> | unsubscribe join another player's sphere or return to your own. This package has the receiver, the EM Rail Ejector and their multiblocks, the beam and solar-sail components, the carried recipes and the advancement tree (the root and the six sphere-percentage milestones, published from the sphere's progress every 200 ticks); the client renderers and GUIs are not ported yet."""
 authors = ["Buuz135 (upstream)", "Horizon native mod contributors"]
 # A native mod: Rust in src/, compiled by the launcher against the game build [native] pins,
 # beside data/ and assets/. The id is the resource namespace and the only identity: Cargo's
@@ -29,5 +29,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
