@@ -31,40 +31,66 @@ data files; see [`FINDINGS.md`](FINDINGS.md) for what was read and
   into its **100,000,000 FE** buffer, then offers the same amount to the block
   below. The buffer is the declared `horizon:energy` capability, drainable
   through the machine's bottom face only, as upstream registers it.
+- **The EM Rail Ejector.** The second controller: a **3×3×3** multiblock (ten
+  placeholders), a **400,000 FE** fill-only buffer, one input slot served through
+  the item capability, and a 120-tick bar that costs `ramp-up² × 40` FE a tick
+  and, when it finishes, consumes up to `ramp-up` beam or solar-sail components
+  and adds their sails and beams to the shared sphere (sail 1, sail package 8,
+  beam 1, beam package 4). Right-clicking its shell opens its **menu**: the
+  machine's one slot and the player's inventory, so a player can put a component
+  in or take it out by hand (the slot refuses anything else), and its two **data
+  slots** publish the bar and the buffer (in kFE, since a data slot is 16-bit on
+  the wire as vanilla's) for the screen to read. Upstream's custom
+  screen look, its readout widgets and its subscribe/unsubscribe buttons are not
+  drawn yet; the buttons' messages are the commands below.
+- **The advancement tree.** The jar's seven advancements are carried: the root
+  (granted by any inventory change) and the six sphere-percentage milestones
+  (5, 15, 25, 50, 75 and 100 %). Every 200 ticks each online player's
+  subscribed sphere is checked and each reached milestone is fired through the
+  mod's own criterion trigger, as upstream's `publishAdvancements` awards them.
 - **The readout and the commands.** `/dysoncubeproject status <x> <y> <z>` prints
   what upstream's `DysonProgressGuiAddon` shows (the sphere it reads, progress,
-  power gen, power con, beams, sails) plus the buffer; upstream's own
-  `/dysoncubeproject set|add beams|panels <sphere> <n>` change a sphere by id at
-  permission level 4.
+  power gen, power con, beams, sails) plus the buffer or the ejector's bar, and
+  upstream's own `/dysoncubeproject set|add beams|panels <sphere> <n>` change a
+  sphere by id at permission level 4. An operator form,
+  `/dysoncubeproject energy <x> <y> <z> <value>`, fills either controller's FE
+  buffer in game (clamped to its capacity) so the buffer's cost can be measured;
+  it is the in-game energy source the pin's own content does not provide. The
+  pair `/dysoncubeproject subscribe <sphere>` and `/dysoncubeproject unsubscribe`
+  is what the GUI's two buttons send, as level-0 commands: a player joins another
+  player's sphere, or returns to their own, without an operator.
 
 ## What it does not do (yet)
 
-The **EM Rail Ejector** — the second controller, and the only way to put beams
-and sails into a sphere — is not ported. Neither is the **client half** (both
-block-entity renderers, the hologram, the sky replacement, the GUI screens with
-the subscribe/unsubscribe buttons, the shaders, the sounds), the advancements, or
-the beam/sail data components. [`notes.md`](notes.md) lists them all, and why each
-is a gap rather than a shortcut.
+The **client half** (both block-entity renderers, the hologram, the sky
+replacement, the ejector's custom screen look and its readout widgets, the
+shaders, the sounds) and the beam/sail **data components** are not ported. The
+ejector's menu and its slot are ported (right-click the shell); the buttons' own
+messages are available as the `subscribe`/`unsubscribe` commands, but the
+widgets that send them are not. [`notes.md`](notes.md) lists them all, and why
+each is a gap rather than a shortcut.
 
 ## Build and check
 
-The package is built by the launcher's `cargo-horizon-mod`, which fetches the
-pinned SDK into `.horizon/sdk/` (git-ignored) on first use:
+Builds and tests run hosted, on the author repo's
+`test/github-actions-dysoncubeproject` branch: the pipeline compiles the
+package against the pinned SDK, runs `cargo fmt --check`, `cargo test`, clippy,
+`cargo horizon-mod check`/`fits` and the in-game scenario, then deploys the
+built `.hmod`:
 
 ```sh
-cd ports/dysoncubeproject
-cargo test --offline                        # the pure rules, no game
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
-rm -f Cargo.lock && cargo horizon-mod build # -> target/horizon-mod/dysoncubeproject.hmod
-cargo horizon-mod check dysoncubeproject.hmod
-cargo horizon-mod fits dysoncubeproject.hmod --build nightly
+ports/tools/gh-slice.sh prepare  dysoncubeproject
+ports/tools/gh-slice.sh dispatch dysoncubeproject   # RUN_ID
+ports/tools/gh-slice.sh watch-bg dysoncubeproject <run-id>
+ports/tools/gh-slice.sh await    dysoncubeproject <run-id>
+ports/tools/gh-slice.sh mirror   dysoncubeproject <run-id>
 ```
 
-`build` packs, it does not compile: the native compile is the launcher's
-`horizon-launcher native-build . --trust-native-code`. `tools/e2e.sh` runs the
-in-game scenario against such a game; the 0.1.0 runs (and their gaps) are
-recorded in [`VALIDATION.md`](VALIDATION.md).
+The package is packed by the launcher's `cargo-horizon-mod`, which fetches the
+pinned SDK into `.horizon/sdk/` (git-ignored) on first use; the native compile
+is the launcher's `horizon-launcher native-build . --trust-native-code`.
+`tools/e2e.sh` is the in-game scenario the hosted workflow runs; earlier runs
+(and their gaps) are recorded in [`VALIDATION.md`](VALIDATION.md).
 
 ## Licence
 
